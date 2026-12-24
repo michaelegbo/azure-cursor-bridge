@@ -1,7 +1,7 @@
 {
-    "name":  "azure-cursor-bridge-desktop",
-    "version":  "3.5.0",
-    "description":  "Azure GPT-6 Astra and Claude Opus 5 bridge for Cursor",
+    "name":  "router-bridge-desktop",
+    "version":  "4.0.1",
+    "description":  "Router Bridge desktop app: your Claude and ChatGPT plans behind an OpenAI-compatible API",
     "author":  "Local installation",
     "private":  true,
     "type":  "module",

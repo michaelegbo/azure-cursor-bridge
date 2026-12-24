@@ -1,9 +1,9 @@
 {
-  "name": "azure-cursor-bridge",
-  "version": "3.5.0",
+  "name": "router-bridge",
+  "version": "4.0.1",
   "private": true,
   "type": "module",
-  "description": "Azure GPT-6 Astra and Claude Opus 5 bridge for Cursor and Codex",
+  "description": "OpenAI-compatible bridge from Cursor, Codex and other clients to your Claude subscription and ChatGPT plan, with a prompt optimizer",
   "main": "electron/main.mjs",
   "scripts": {
     "start": "node src/server.mjs",
@@ -25,8 +25,8 @@
   },
   "build": {
     "appId": "com.local.codexcursorbridge",
-    "productName": "Azure Cursor Bridge",
-    "artifactName": "Azure-Cursor-Bridge-${version}-${os}-${arch}.${ext}",
+    "productName": "Router Bridge",
+    "artifactName": "Router-Bridge-${version}-${os}-${arch}.${ext}",
     "asar": false,
     "afterPack": "build/after-pack.cjs",
     "directories": {
@@ -66,7 +66,7 @@
       "createStartMenuShortcut": true,
       "installerIcon": "icon.ico",
       "uninstallerIcon": "icon.ico",
-      "shortcutName": "Azure Cursor Bridge"
+      "shortcutName": "Router Bridge"
     },
     "mac": {
       "icon": "icon.png",
@@ -97,6 +97,7 @@
     "linux": {
       "icon": "icon.png",
       "category": "Development",
+      "maintainer": "Router Bridge <michaelegbo@users.noreply.github.com>",
       "target": [
         "AppImage",
         "deb"

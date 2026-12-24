@@ -4,18 +4,39 @@ import path from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { BridgeError } from './errors.mjs';
-import { responsesToChat } from './azure-adapter.mjs';
-
-// Bridge effort levels -> Claude Code thinking budgets (MAX_THINKING_TOKENS).
-export const CLI_EFFORT_THINKING = { low: 0, medium: 4096, high: 16384, xhigh: 32768, max: 63999 };
+import { responsesToChat } from './convert.mjs';
 
 const CALL_OPEN = '<<<TOOL_CALL>>>';
 const CALL_CLOSE = '<<<END_TOOL_CALL>>>';
 
-export function claudeCliPath() {
-  return path.join(os.homedir(), '.local', 'bin', process.platform === 'win32' ? 'claude.exe' : 'claude');
+// A path set in Settings wins; otherwise the native installer location, the
+// usual macOS package-manager folders (apps opened from Finder don't inherit
+// the shell PATH), then PATH. Returns the installer location when nothing is
+// found so "not installed" checks have a concrete path to report.
+export function claudeCliPath(override = '') {
+  if (override && existsSync(override)) return override;
+  const name = process.platform === 'win32' ? 'claude.exe' : 'claude';
+  const candidates = [path.join(os.homedir(), '.local', 'bin', name)];
+  if (process.platform === 'darwin') candidates.push('/opt/homebrew/bin/claude', '/usr/local/bin/claude');
+  for (const dir of (process.env.PATH || '').split(path.delimiter)) if (dir) candidates.push(path.join(dir, name));
+  return candidates.find(p => existsSync(p)) || candidates[0];
 }
-export function claudeCliAvailable() { return existsSync(claudeCliPath()); }
+export function claudeCliAvailable(override = '') { return existsSync(claudeCliPath(override)); }
+
+// Saved Claude accounts. 'default' is this computer's normal Claude login;
+// every other account keeps its own login in its own CLI config dir under the
+// bridge state dir, so switching accounts never signs Claude Code itself out.
+export const CLAUDE_ACCOUNT_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
+export function claudeAccountDir(stateDir, id) {
+  return id && id !== 'default' && CLAUDE_ACCOUNT_ID.test(id) ? path.join(stateDir, 'claude-accounts', id) : null;
+}
+// The config dir of the account the bridge app has selected (null = default).
+export function activeClaudeConfigDir(db, stateDir) {
+  let id = 'default';
+  try { id = db.settingGet('claude-account-active') || 'default'; } catch {}
+  const dir = claudeAccountDir(stateDir, id);
+  return dir && existsSync(dir) ? dir : null;
+}
 
 const text = c => typeof c === 'string' ? c : (c || []).map(p => p.text || '').filter(Boolean).join('\n');
 
@@ -39,8 +60,9 @@ function toolInstructions(tools) {
 // prompt with a strict call format, calls are parsed out of the stream and
 // returned as OpenAI tool_calls, and tool results come back in the next
 // stateless request. Claude Code's own built-in tools stay fully disabled.
-export async function runClaudeCli({ body, protocol, route, effort, sink, signal, stateDir }) {
-  if (!claudeCliAvailable()) throw new BridgeError('The Claude CLI is not installed on the bridge machine.', 503);
+export async function runClaudeCli({ body, protocol, route, effort, sink, signal, stateDir, configDir = null, cliPath = '' }) {
+  const exe = claudeCliPath(cliPath);
+  if (!existsSync(exe)) throw new BridgeError('The Claude CLI is not installed on the bridge machine (or set its location in the bridge app → Settings → Tools).', 503);
   const base = protocol === 'chat' ? body : responsesToChat(body);
   const tools = (base.tools || []).filter(t => t.function?.name || t.name);
   const systemParts = [];
@@ -80,10 +102,22 @@ export async function runClaudeCli({ body, protocol, route, effort, sink, signal
   // --tools "" removes every Claude Code built-in tool: the model can only
   // "call" the emulated client tools above, and bridge callers can never
   // drive real tools on this machine.
-  const args = ['-p', '--model', route.deployment, '--output-format', 'stream-json', '--include-partial-messages', '--verbose', '--max-turns', '1', '--strict-mcp-config', '--restricted', '--tools', '', '--system-prompt-file', systemFile];
-  const child = spawn(claudeCliPath(), args, {
+  // The owner's own Claude Code setup stays out of bridge runs: no skills or
+  // slash commands, no MCP servers, no user-level settings or hooks (only the
+  // empty sandbox's project settings load), and nothing saved as a session.
+  const args = ['-p', '--model', route.deployment, '--output-format', 'stream-json', '--include-partial-messages', '--verbose', '--max-turns', '1', '--strict-mcp-config', '--restricted', '--tools', '', '--disable-slash-commands', '--no-session-persistence', '--setting-sources', 'project', '--system-prompt-file', systemFile];
+  const cliEnv = { ...process.env, CLAUDE_CODE_DISABLE_AUTOUPDATE: '1' };
+  if (configDir) cliEnv.CLAUDE_CONFIG_DIR = configDir;
+  // Current Claude models always think adaptively and effort is the control
+  // (--effort takes the bridge's five levels). An effort level or thinking
+  // budget from this computer's environment would override the request's, so
+  // both are dropped.
+  args.push('--effort', effort || 'medium');
+  delete cliEnv.MAX_THINKING_TOKENS;
+  delete cliEnv.CLAUDE_CODE_EFFORT_LEVEL;
+  const child = spawn(exe, args, {
     cwd: workDir,
-    env: { ...process.env, MAX_THINKING_TOKENS: String(CLI_EFFORT_THINKING[effort] ?? 16384), CLAUDE_CODE_DISABLE_AUTOUPDATE: '1' },
+    env: cliEnv,
     windowsHide: true,
   });
   child.stdin.end(prompt);
@@ -159,7 +193,7 @@ export async function runClaudeCli({ body, protocol, route, effort, sink, signal
         if (errorMessage && fullText && /max.?turns|Claude CLI request failed/i.test(errorMessage)) errorMessage = null;
         if (errorMessage) {
           const notLoggedIn = /not logged in|authentication/i.test(errorMessage);
-          reject(new BridgeError(notLoggedIn ? 'The Claude CLI is not logged in. Open the bridge app and use “Log in with Claude”.' : errorMessage, notLoggedIn ? 503 : 502));
+          reject(new BridgeError(notLoggedIn ? `The Claude account the bridge is set to use${configDir ? ` (${path.basename(configDir)})` : ''} is not logged in. Open Router Bridge → Accounts → Claude account and log in, or switch to another account.` : errorMessage, notLoggedIn ? 503 : 502));
         } else if (code !== 0 && !gotResult && !fullText) {
           reject(new BridgeError(`Claude CLI exited with code ${code}: ${stderrText.slice(0, 200)}`, 502));
         } else resolve();
@@ -178,7 +212,11 @@ export async function runClaudeCli({ body, protocol, route, effort, sink, signal
       if (match) { try { call = JSON.parse(match[0]); } catch {} }
     }
     if (call?.name) {
-      sink.tool({ callId: `call_${randomUUID().replaceAll('-', '').slice(0, 24)}`, name: String(call.name), arguments: call.arguments && typeof call.arguments === 'object' ? call.arguments : {} });
+      const callId = `call_${randomUUID().replaceAll('-', '').slice(0, 24)}`;
+      const args = call.arguments && typeof call.arguments === 'object' ? call.arguments : {};
+      const freeform = tools.find(t => (t.function?.name || t.name) === call.name)?.freeform;
+      if (freeform && sink.customTool) sink.customTool({ callId, name: String(call.name), input: typeof args.input === 'string' ? args.input : JSON.stringify(args) });
+      else sink.tool({ callId, name: String(call.name), arguments: args });
       sink.completeForTool();
       return;
     }

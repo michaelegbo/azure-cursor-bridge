@@ -30,11 +30,22 @@ async function main() {
   if (fs.existsSync(dest)) return console.log("cloudflared already vendored");
 
   if (platform === "darwin") {
-    const asset = arch === "arm64" ? "cloudflared-darwin-arm64.tgz" : "cloudflared-darwin-amd64.tgz";
-    const tgz = path.join(dir, "cloudflared.tgz");
-    await download(`${base}/${asset}`, tgz);
-    execFileSync("tar", ["-xzf", tgz, "-C", dir]);
-    fs.rmSync(tgz);
+    // One build machine makes both the Apple Silicon and the Intel app, so the
+    // bundled binary must run on both: join the two into a universal binary.
+    const arches = process.env.CLOUDFLARED_ARCH ? [arch === "arm64" ? "arm64" : "amd64"] : ["arm64", "amd64"];
+    const parts = [];
+    for (const a of arches) {
+      const sub = path.join(dir, `tmp-${a}`);
+      fs.mkdirSync(sub, { recursive: true });
+      const tgz = path.join(sub, "cloudflared.tgz");
+      await download(`${base}/cloudflared-darwin-${a}.tgz`, tgz);
+      execFileSync("tar", ["-xzf", tgz, "-C", sub]);
+      parts.push(path.join(sub, "cloudflared"));
+    }
+    if (parts.length > 1) execFileSync("lipo", ["-create", "-output", dest, ...parts]);
+    else fs.copyFileSync(parts[0], dest);
+    for (const a of arches) fs.rmSync(path.join(dir, `tmp-${a}`), { recursive: true, force: true });
+    if (parts.length > 1) console.log(execFileSync("lipo", ["-info", dest]).toString().trim());
   } else {
     const asset = arch === "arm64" ? "cloudflared-linux-arm64" : "cloudflared-linux-amd64";
     await download(`${base}/${asset}`, dest);
