@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -22,7 +22,6 @@ const DISABLED_FEATURES = [
 // Anything but a message, reasoning or a plan update means Codex tried to act.
 const ALLOWED_ITEMS = new Set(['agent_message', 'reasoning', 'todo_list', 'error']);
 const EFFORT_ORDER = ['low', 'medium', 'high', 'xhigh', 'max'];
-const MAX_EFFORT = { 'gpt-5.5': 'xhigh' };
 
 // Saved ChatGPT accounts, like the Claude ones: 'default' is this computer's
 // own Codex login (~/.codex); every other account keeps its own login in its
@@ -162,7 +161,7 @@ export function buildPrompt(body, protocol, maxChars = promptBudget()) {
   const specs = toolSpecs(body.tools);
   let header = [
     '# Conversation from a client application',
-    'Reply to the last Human message as the Assistant, following the client instructions below. You have no tools of your own in this environment; only the client tools listed (if any) exist.',
+    'Reply to the last Human message as the Assistant, following the client instructions below. The only tools are the client tools listed below (if any): to read files, run commands or take any other action in the client\'s workspace, call one of them as described and the client will run it and send you the result.',
     system.length ? `## Client instructions\n${system.join('\n\n')}` : '',
     specs.length ? toolInstructions(specs) : '',
   ].filter(Boolean).join('\n\n');
@@ -173,21 +172,68 @@ export function buildPrompt(body, protocol, maxChars = promptBudget()) {
   return { prompt: `${header}\n\n# Conversation\n\n${conversation}`, specs, dropped };
 }
 
-export function clampEffort(deployment, effort) {
-  const max = MAX_EFFORT[deployment];
-  if (!max || !EFFORT_ORDER.includes(effort)) return effort;
-  return EFFORT_ORDER.indexOf(effort) > EFFORT_ORDER.indexOf(max) ? max : effort;
+// The highest effort the model supports, from the ChatGPT plan's catalog
+// (supported: the model's levels there; empty = unknown, passed through).
+export function clampEffort(effort, supported = []) {
+  const known = EFFORT_ORDER.filter(e => supported.includes(e));
+  if (!known.length || !EFFORT_ORDER.includes(effort) || known.includes(effort)) return effort;
+  const below = known.filter(e => EFFORT_ORDER.indexOf(e) < EFFORT_ORDER.indexOf(effort));
+  return below.at(-1) || known[0];
 }
 
-export function codexArgs({ deployment, effort, workDir }) {
+// Codex adds its own scaffolding to every run: about 18k characters of agent
+// instructions for its shell, patch and planning tools, a catalog of every
+// skill installed for the Codex app, and permission and environment notes.
+// None of it applies to a bridge request (every Codex tool is off, and the
+// client's own instructions are in the prompt), so the bridge replaces the
+// agent instructions with its own short file, turns the optional notes off
+// and switches off the owner's installed skills for these runs only. That
+// leaves about a fifth of it (Codex's built-in system skills, its multi-agent
+// note and the owner's global AGENTS.md, which have no switch).
+export const BRIDGE_CODEX_INSTRUCTIONS = [
+  'You are a language model answering one request relayed by an API proxy for a client application, such as an AI coding tool.',
+  'The user message holds everything for this request: the client\'s own instructions (follow them as your system instructions), the conversation so far, and, when the client offers tools, the exact protocol for calling them.',
+  'You have no built-in tools here. The client\'s tools are how you act: to read or change files, search, run commands or do anything else in the client\'s workspace, call the right client tool exactly as the protocol in the user message describes. The client runs it and sends you the result in the next message. Never say you cannot access files or the workspace when a client tool can do it.',
+].join('\n');
+const QUIET_NOTES = ['include_permissions_instructions', 'include_environment_context', 'include_apps_instructions', 'include_collaboration_mode_instructions', 'include_skills_usage_instructions', 'include_plugin_usage_instructions', 'include_apps_usage_instructions'];
+const MAX_SKILL_CONFIG_CHARS = 20000; // keeps the command line well under Windows' 32k limit
+const tomlString = v => JSON.stringify(String(v).replace(/\\/g, '/'));
+
+// The SKILL.md files the owner installed for the Codex app (not Codex's own
+// built-in skills in .system).
+export function userCodexSkills(codexHome = null) {
+  const root = path.join(codexHome || process.env.CODEX_HOME || path.join(os.homedir(), '.codex'), 'skills');
+  let entries = [];
+  try { entries = readdirSync(root, { withFileTypes: true }); } catch { return []; }
+  return entries.filter(d => d.isDirectory() && !d.name.startsWith('.')).map(d => path.join(root, d.name, 'SKILL.md')).filter(f => existsSync(f)).sort();
+}
+
+export function codexArgs({ deployment, effort, workDir, efforts = [], instructionsFile = null, skills = [] }) {
+  const skillConfig = [];
+  let size = 0;
+  for (const file of skills) {
+    const entry = `{path=${tomlString(file)},enabled=false}`;
+    if ((size += entry.length + 1) > MAX_SKILL_CONFIG_CHARS) break;
+    skillConfig.push(entry);
+  }
   return [
     'exec', '--json', '--ephemeral', '--ignore-user-config', '--ignore-rules', '--skip-git-repo-check',
     '-s', 'read-only', '-C', workDir, '-m', deployment,
     '-c', 'approval_policy="never"', '-c', 'web_search="disabled"',
-    '-c', `model_reasoning_effort="${clampEffort(deployment, effort)}"`,
+    '-c', `model_reasoning_effort="${clampEffort(effort, efforts)}"`,
+    ...(instructionsFile ? ['-c', `model_instructions_file=${tomlString(instructionsFile)}`] : []),
+    ...QUIET_NOTES.flatMap(k => ['-c', `${k}=false`]),
+    ...(skillConfig.length ? ['-c', `skills.config=[${skillConfig.join(',')}]`] : []),
     ...DISABLED_FEATURES.flatMap(f => ['--disable', f]),
     '-',
   ];
+}
+
+// The bridge's replacement for Codex's agent instructions, kept in the state dir.
+function instructionsFileFor(stateDir) {
+  const file = path.resolve(stateDir, 'codex-bridge-instructions.md');
+  try { if (readFileSync(file, 'utf8') === BRIDGE_CODEX_INSTRUCTIONS) return file; } catch {}
+  try { writeFileSync(file, BRIDGE_CODEX_INSTRUCTIONS); return file; } catch { return null; }
 }
 
 export async function runChatgptCli({ body, protocol, route, effort, sink, signal, stateDir, cliPath = '', codexHome = null }) {
@@ -206,7 +252,7 @@ export async function runChatgptCli({ body, protocol, route, effort, sink, signa
     const built = buildPrompt(body, protocol, budget);
     specs = built.specs;
     try {
-      finalText = await runOnce(exe, built.prompt, { route, effort, workDir, sink, signal, codexHome });
+      finalText = await runOnce(exe, built.prompt, { route, effort, workDir, sink, signal, codexHome, instructionsFile: instructionsFileFor(stateDir) });
       break;
     } catch (error) {
       if (attempt === 0 && error.tooLong && !signal?.aborted) { budget = Math.floor(budget * 0.6); continue; }
@@ -216,10 +262,10 @@ export async function runChatgptCli({ body, protocol, route, effort, sink, signa
   return deliver(finalText, specs, sink);
 }
 
-function runOnce(exe, prompt, { route, effort, workDir, sink, signal, codexHome }) {
+function runOnce(exe, prompt, { route, effort, workDir, sink, signal, codexHome, instructionsFile }) {
   const env = { ...process.env };
   if (codexHome) env.CODEX_HOME = codexHome;
-  const child = spawn(exe, codexArgs({ deployment: route.deployment, effort, workDir }), { cwd: workDir, env, windowsHide: true });
+  const child = spawn(exe, codexArgs({ deployment: route.deployment, effort, workDir, efforts: route.efforts || [], instructionsFile, skills: userCodexSkills(codexHome) }), { cwd: workDir, env, windowsHide: true });
   // Codex may exit before reading a large prompt; an unhandled EPIPE on stdin
   // would otherwise crash the whole proxy. The exit handler reports the error.
   child.stdin.on('error', () => {});
@@ -268,7 +314,7 @@ function runOnce(exe, prompt, { route, effort, workDir, sink, signal, codexHome 
             return reject(err);
           }
           const auth = /not logged in|log ?in|401|unauthori[sz]ed|sign in|auth/i.test(problem);
-          return reject(new BridgeError(auth ? `The ChatGPT account the bridge is set to use${codexHome ? ` (${path.basename(codexHome)})` : ''} is not signed in. Open the bridge app → ChatGPT account and log in, or switch to another account.` : String(problem).slice(0, 300), auth ? 503 : 502));
+          return reject(new BridgeError(auth ? `The ChatGPT account the bridge is set to use${codexHome ? ` (${path.basename(codexHome)})` : ''} is not signed in. Open Router Bridge → Accounts → ChatGPT account and log in, or switch to another account.` : String(problem).slice(0, 300), auth ? 503 : 502));
         }
         resolve(finalText);
       });

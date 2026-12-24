@@ -18,7 +18,11 @@ test('missing or invalid preferences fall back to the defaults', () => {
   assert.equal(s.tunnelFallback, true);
   assert.equal(s.requestHistoryLimit, 500);
   assert.equal(s.breakdownLimit, 60);
-  assert.equal(s.analyzerModel, 'azure-astra');
+  assert.equal(s.analyzerModel, 'bridge-claude-haiku');
+  assert.equal(s.optimizerLevel, 'off');
+  assert.equal(normalizeAppSettings({ optimizerLevel: 'aggressive' }).optimizerLevel, 'aggressive');
+  assert.equal(normalizeAppSettings({ optimizerLevel: 'extreme' }).optimizerLevel, 'off');
+  assert.equal(normalizeAppSettings({ analyzerModel: 'azure-astra' }).analyzerModel, 'bridge-claude-haiku', 'old Azure choices fall back');
   assert.equal(s.claudeCliPath, '');
   assert.equal(normalizeAppSettings({ tunnelMode: 'off', requestHistoryLimit: 2000 }).requestHistoryLimit, 2000);
 });
@@ -46,16 +50,36 @@ test('history limits come from Settings, and each part of the database can be cl
       db.upsertRequest({ id: `00000000-0000-0000-0000-${String(i).padStart(12, '0')}`, at, model: 'm', status: 'ok' });
       db.saveDetail(`d${i}`, { at });
     }
-    db.usageAdd('m', { inputTokens: 5, cachedTokens: 0, outputTokens: 1 });
+    db.queueRecord('m', { waitedMs: 0, queued: false, jumpedAhead: 0 });
     db.guestUpsert({ id: 'g', label: 'G', key: 'k', createdAt: new Date().toISOString() });
-    assert.deepEqual(db.stats(), { requests: 50, breakdowns: 10, usageDays: 1, guestKeys: 1 });
+    assert.deepEqual(db.stats(), { requests: 50, breakdowns: 10, guestKeys: 1 });
     assert.equal(db.listRequests(1)[0].id.endsWith('69'), true, 'the newest requests are kept');
     db.clearRequests();
-    db.clearUsage();
+    db.clearQueue();
+    assert.deepEqual(db.queueAggregate(1), {});
     db.clearGuestKeys();
     db.settingDelete('app-settings');
-    assert.deepEqual(db.stats(), { requests: 0, breakdowns: 0, usageDays: 0, guestKeys: 0 });
+    assert.deepEqual(db.stats(), { requests: 0, breakdowns: 0, guestKeys: 0 });
     assert.equal(db.settingGet('app-settings'), null);
+  } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a temporary key is deleted once its time is up; guest keys and the usage history table are gone', () => {
+  const dir = tmp();
+  let db = openDb(dir);
+  try {
+    const now = Date.now();
+    db.guestUpsert({ id: 'guest', label: 'Guest', key: 'g'.repeat(20), createdAt: new Date(now).toISOString() });
+    db.guestUpsert({ id: 'soon', label: 'Soon', key: 's'.repeat(20), createdAt: new Date(now).toISOString(), expiresAt: new Date(now + 3600000).toISOString() });
+    db.guestUpsert({ id: 'past', label: 'Past', key: 'p'.repeat(20), createdAt: new Date(now - 7200000).toISOString(), expiresAt: new Date(now - 1000).toISOString() });
+    assert.deepEqual(db.guestPurgeExpired(now), ['Past']);
+    assert.deepEqual(db.guestList().map(k => k.id).sort(), ['guest', 'soon']);
+    assert.deepEqual(db.guestPurgeExpired(now + 3600000), ['Soon'], 'gone exactly at its end time');
+    assert.deepEqual(db.guestList().map(k => k.id), ['guest']);
+    db.close();
+    db = openDb(dir);
+    assert.equal(typeof db.usageAdd, 'undefined');
+    assert.equal(db.guestList().length, 1);
   } finally { db.close(); rmSync(dir, { recursive: true, force: true }); }
 });
 

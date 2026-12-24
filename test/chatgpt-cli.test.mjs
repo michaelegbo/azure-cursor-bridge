@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { buildPrompt, clampEffort, codexArgs, promptBudget } from '../src/chatgpt-cli-adapter.mjs';
+import { buildPrompt, clampEffort, codexArgs, promptBudget, userCodexSkills } from '../src/chatgpt-cli-adapter.mjs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 test('a conversation too long for the model keeps its newest messages and stays under the Codex limit', () => {
   const messages = [{ role: 'system', content: 'Instructions stay.' }];
@@ -50,10 +53,14 @@ test('every Codex tool that could act on this machine is switched off', () => {
   assert.equal(args.at(-1), '-', 'the prompt is read from stdin, never from the command line');
 });
 
-test('reasoning effort is capped where a model has no max', () => {
-  assert.equal(clampEffort('gpt-5.5', 'max'), 'xhigh');
-  assert.equal(clampEffort('gpt-5.5', 'high'), 'high');
-  assert.equal(clampEffort('gpt-6-astra', 'max'), 'max');
+test('reasoning effort is capped at the highest level the plan lists for the model', () => {
+  assert.equal(clampEffort('max', ['low', 'medium', 'high', 'xhigh']), 'xhigh');
+  assert.equal(clampEffort('high', ['low', 'medium', 'high', 'xhigh']), 'high');
+  assert.equal(clampEffort('max', ['low', 'medium', 'high', 'xhigh', 'max']), 'max');
+  assert.equal(clampEffort('xhigh', ['low', 'medium', 'high']), 'high');
+  assert.equal(clampEffort('max', []), 'max', 'no catalog: pass through');
+  const args = codexArgs({ deployment: 'gpt-6.1-terra', effort: 'max', workDir: 'C:/empty', efforts: ['low', 'medium', 'high'] });
+  assert.ok(args.includes('model_reasoning_effort="high"'));
 });
 
 test('a chat conversation with tool calls becomes one prompt with the tool protocol', () => {
@@ -88,4 +95,23 @@ test('Codex-style freeform tools and their results carry over from a responses r
   assert.match(prompt, /"name":"exec","arguments":\{"input":"npm test"\}/);
   assert.match(prompt, /Tool result \(exec\):\n2 passing/);
   assert.match(prompt, /You are Codex\./);
+});
+
+test('Codex runs without its own agent instructions, optional notes or the owner’s installed skills', () => {
+  const home = mkdtempSync(path.join(os.tmpdir(), 'codex-home-'));
+  try {
+    for (const name of ['alpha', 'beta', '.system']) { mkdirSync(path.join(home, 'skills', name), { recursive: true }); writeFileSync(path.join(home, 'skills', name, 'SKILL.md'), '# x'); }
+    mkdirSync(path.join(home, 'skills', 'no-skill-file'));
+    const skills = userCodexSkills(home);
+    assert.deepEqual(skills.map(f => path.basename(path.dirname(f))), ['alpha', 'beta'], 'Codex’s own .system skills and folders without SKILL.md are left alone');
+    const args = codexArgs({ deployment: 'gpt-6-luna', effort: 'low', workDir: 'C:/empty', instructionsFile: 'C:\\state\\codex-bridge-instructions.md', skills });
+    assert.ok(args.includes('model_instructions_file="C:/state/codex-bridge-instructions.md"'));
+    for (const k of ['include_permissions_instructions', 'include_environment_context', 'include_skills_usage_instructions']) assert.ok(args.includes(`${k}=false`), k);
+    const cfg = args.find(a => a.startsWith('skills.config='));
+    assert.match(cfg, /alpha\/SKILL\.md",enabled=false\},\{path=".*beta\/SKILL\.md",enabled=false\}\]$/);
+    assert.equal(args.at(-1), '-');
+    const many = codexArgs({ deployment: 'm', effort: 'low', workDir: 'w', skills: Array.from({ length: 2000 }, (_, i) => `C:/skills/skill-${i}/SKILL.md`) });
+    assert.ok(many.find(a => a.startsWith('skills.config=')).length < 21000, 'the command line stays short');
+    assert.equal(codexArgs({ deployment: 'm', effort: 'low', workDir: 'w' }).some(a => a.startsWith('skills.config=') || a.startsWith('model_instructions_file=')), false);
+  } finally { rmSync(home, { recursive: true, force: true }); }
 });

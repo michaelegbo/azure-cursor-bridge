@@ -1,7 +1,7 @@
 {
-  "slug": "azure-astra",
-  "display_name": "Azure GPT-6 Astra",
-  "description": "GPT-6 Astra through the local Azure Cursor Bridge.",
+  "slug": "bridge-model",
+  "display_name": "Bridge model",
+  "description": "A model through the local Router Bridge.",
   "default_reasoning_level": "high",
   "supported_reasoning_levels": [
     {
@@ -57,6 +57,6 @@
   "include_apps_usage_instructions": true,
   "apply_patch_tool_type": "freeform",
   "web_search_tool_type": "text_and_image",
-  "comp_hash": "azure-bridge-v1",
+  "comp_hash": "router-bridge-v1",
   "base_instructions": "You are Codex, a coding agent. Follow the active developer and user instructions and use the provided tools to complete the task."
 }

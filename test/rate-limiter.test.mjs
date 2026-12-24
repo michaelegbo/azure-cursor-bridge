@@ -126,7 +126,7 @@ test('a client that disconnects leaves the queue and unblocks the requests behin
   assert.equal(q.snapshot()[0].stats.cancelled, 1);
 });
 
-test('an Azure 429 pauses the queue for the Retry-After time', async () => {
+test('an upstream 429 pauses the queue for the Retry-After time', async () => {
   const c = fakeClock();
   const q = createTpmQueue(c);
   req(q, 100);

@@ -1,5 +1,5 @@
 import { DatabaseSync } from 'node:sqlite';
-import { readFileSync, readdirSync, existsSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { normalizeAppSettings } from './app-settings.mjs';
 
@@ -22,11 +22,7 @@ export function openDb(stateDir) {
       id TEXT PRIMARY KEY, label TEXT, key TEXT, enabled INTEGER DEFAULT 1,
       created_at TEXT, expires_at TEXT, requests INTEGER DEFAULT 0, last_used_at TEXT
     );
-    CREATE TABLE IF NOT EXISTS usage_daily(
-      day TEXT, model TEXT, requests INTEGER DEFAULT 0, input_tokens INTEGER DEFAULT 0,
-      cached_tokens INTEGER DEFAULT 0, output_tokens INTEGER DEFAULT 0,
-      PRIMARY KEY(day, model)
-    );
+    DROP TABLE IF EXISTS usage_daily;
     CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
     CREATE TABLE IF NOT EXISTS queue_daily(
       day TEXT, model TEXT, admitted INTEGER DEFAULT 0, queued INTEGER DEFAULT 0,
@@ -41,15 +37,6 @@ export function openDb(stateDir) {
   try { db.exec(`ALTER TABLE requests ADD COLUMN queue_jumped INTEGER`); } catch {}
   try { db.exec(`ALTER TABLE requests ADD COLUMN tier_requested TEXT`); } catch {}
   try { db.exec(`ALTER TABLE requests ADD COLUMN tier_served TEXT`); } catch {}
-  for (const col of ['fast_input_tokens', 'fast_cached_tokens', 'fast_output_tokens']) {
-    try { db.exec(`ALTER TABLE usage_daily ADD COLUMN ${col} INTEGER DEFAULT 0`); } catch {}
-  }
-  const usageRow = r => ({
-    requests: r.requests || 0, inputTokens: r.input_tokens || 0,
-    cachedTokens: r.cached_tokens || 0, outputTokens: r.output_tokens || 0,
-    fastInputTokens: r.fast_input_tokens || 0, fastCachedTokens: r.fast_cached_tokens || 0,
-    fastOutputTokens: r.fast_output_tokens || 0,
-  });
 
   const requestToRow = r => ({
     id: r.id, at: r.at, model: r.model ?? null, deployment: r.deployment ?? null,
@@ -122,6 +109,12 @@ export function openDb(stateDir) {
         .run(k.id, k.label, k.key, k.enabled === false ? 0 : 1, k.createdAt, k.expiresAt ?? null, k.requests || 0, k.lastUsedAt ?? null, JSON.stringify(k.history || []));
     },
     guestDelete(id) { db.prepare(`DELETE FROM guest_keys WHERE id=?`).run(id); },
+    // A key with an end time is temporary: once that time passes it is deleted.
+    guestPurgeExpired(now = Date.now()) {
+      const gone = db.prepare(`SELECT id,label,expires_at FROM guest_keys WHERE expires_at IS NOT NULL`).all().filter(k => Date.parse(k.expires_at) <= now);
+      for (const k of gone) db.prepare(`DELETE FROM guest_keys WHERE id=?`).run(k.id);
+      return gone.map(k => k.label);
+    },
     guestTouch(id) {
       db.prepare(`UPDATE guest_keys SET requests=requests+1,last_used_at=? WHERE id=?`).run(new Date().toISOString(), id);
     },
@@ -131,34 +124,6 @@ export function openDb(stateDir) {
     },
     settingSet(key, value) {
       db.prepare(`INSERT INTO settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`).run(key, JSON.stringify(value));
-    },
-    importDay(day, model, u) {
-      db.prepare(`INSERT INTO usage_daily(day,model,requests,input_tokens,cached_tokens,output_tokens) VALUES(?,?,?,?,?,?)
-        ON CONFLICT(day,model) DO UPDATE SET requests=excluded.requests,input_tokens=excluded.input_tokens,cached_tokens=excluded.cached_tokens,output_tokens=excluded.output_tokens`)
-        .run(day, model, u.requests || 0, u.inputTokens || 0, u.cachedTokens || 0, u.outputTokens || 0);
-    },
-    // Tokens served by Azure's priority (fast) tier are also counted in the
-    // fast_* columns so cost estimates can apply the fast-mode rate to them.
-    usageAdd(model, usage, tierServed = null) {
-      const day = new Date().toISOString().slice(0, 10);
-      const fast = tierServed === 'priority';
-      db.prepare(`INSERT INTO usage_daily(day,model,requests,input_tokens,cached_tokens,output_tokens,fast_input_tokens,fast_cached_tokens,fast_output_tokens) VALUES(?,?,1,?,?,?,?,?,?)
-        ON CONFLICT(day,model) DO UPDATE SET requests=requests+1,input_tokens=input_tokens+excluded.input_tokens,cached_tokens=cached_tokens+excluded.cached_tokens,output_tokens=output_tokens+excluded.output_tokens,fast_input_tokens=fast_input_tokens+excluded.fast_input_tokens,fast_cached_tokens=fast_cached_tokens+excluded.fast_cached_tokens,fast_output_tokens=fast_output_tokens+excluded.fast_output_tokens`)
-        .run(day, model, usage.inputTokens || 0, usage.cachedTokens || 0, usage.outputTokens || 0,
-          fast ? usage.inputTokens || 0 : 0, fast ? usage.cachedTokens || 0 : 0, fast ? usage.outputTokens || 0 : 0);
-    },
-    usageAggregate(daysBack) {
-      let rows;
-      const cols = `model,SUM(requests) requests,SUM(input_tokens) input_tokens,SUM(cached_tokens) cached_tokens,SUM(output_tokens) output_tokens,SUM(fast_input_tokens) fast_input_tokens,SUM(fast_cached_tokens) fast_cached_tokens,SUM(fast_output_tokens) fast_output_tokens`;
-      if (daysBack === null) {
-        rows = db.prepare(`SELECT ${cols} FROM usage_daily GROUP BY model`).all();
-      } else {
-        const cutoff = new Date(Date.now() - (daysBack - 1) * 86400000).toISOString().slice(0, 10);
-        rows = db.prepare(`SELECT ${cols} FROM usage_daily WHERE day>=? GROUP BY model`).all(cutoff);
-      }
-      const res = {};
-      for (const r of rows) res[r.model] = usageRow(r);
-      return res;
     },
     queueRecord(model, ticket) {
       const day = new Date().toISOString().slice(0, 10);
@@ -179,23 +144,12 @@ export function openDb(stateDir) {
         res[r.model] = { admitted: r.admitted || 0, queued: r.queued || 0, waitMs: r.wait_ms || 0, maxWaitMs: r.max_wait_ms || 0, jumped: r.jumped || 0, throttled: r.throttled || 0 };
       return res;
     },
-    usageDaily(days = 30) {
-      const cutoff = new Date(Date.now() - (days - 1) * 86400000).toISOString().slice(0, 10);
-      const rows = db.prepare(`SELECT * FROM usage_daily WHERE day>=? ORDER BY day DESC`).all(cutoff);
-      const byDay = new Map();
-      for (const r of rows) {
-        if (!byDay.has(r.day)) byDay.set(r.day, { day: r.day, models: {} });
-        byDay.get(r.day).models[r.model] = usageRow(r);
-      }
-      return [...byDay.values()];
-    },
     // Local data management (Settings → Local database).
     stats() {
       const count = sql => db.prepare(sql).get().c || 0;
       return {
         requests: count(`SELECT COUNT(*) c FROM requests`),
         breakdowns: count(`SELECT COUNT(*) c FROM request_details`),
-        usageDays: count(`SELECT COUNT(DISTINCT day) c FROM usage_daily`),
         guestKeys: count(`SELECT COUNT(*) c FROM guest_keys`),
       };
     },
@@ -204,10 +158,11 @@ export function openDb(stateDir) {
     // Bloat remover 'deep' summaries, keyed by a hash of the summarized span.
     summaryGet(hash) { return db.prepare(`SELECT summary FROM trim_summaries WHERE hash=?`).get(hash)?.summary || null; },
     summarySet(hash, summary) {
-      db.prepare(`INSERT INTO trim_summaries(hash,at,summary) VALUES(?,?,?) ON CONFLICT(hash) DO UPDATE SET at=excluded.at`).run(hash, new Date().toISOString(), summary);
-      db.prepare(`DELETE FROM trim_summaries WHERE hash NOT IN (SELECT hash FROM trim_summaries ORDER BY at DESC LIMIT 200)`).run();
+      // Shared by bloat-remover summaries and prompt-optimizer decisions.
+      db.prepare(`INSERT INTO trim_summaries(hash,at,summary) VALUES(?,?,?) ON CONFLICT(hash) DO UPDATE SET at=excluded.at, summary=excluded.summary`).run(hash, new Date().toISOString(), summary);
+      db.prepare(`DELETE FROM trim_summaries WHERE hash NOT IN (SELECT hash FROM trim_summaries ORDER BY at DESC LIMIT 600)`).run();
     },
-    clearUsage() { db.exec(`DELETE FROM usage_daily; DELETE FROM queue_daily;`); },
+    clearQueue() { db.exec(`DELETE FROM queue_daily;`); },
     clearGuestKeys() { db.exec(`DELETE FROM guest_keys;`); },
     settingDelete(key) { db.prepare(`DELETE FROM settings WHERE key=?`).run(key); limitsCache.at = 0; },
     // Give freed pages back to the disk; skipped quietly if the proxy is busy writing.
@@ -219,37 +174,13 @@ export function openDb(stateDir) {
   return api;
 }
 
-// One-time import of the pre-SQLite JSON state files. Originals are left in
-// place untouched so a rollback to the previous app version still works.
+// One-time import of the guest keys from the pre-SQLite JSON state file.
 function migrateFromJson(api, stateDir) {
   if (api.settingGet('json-migrated')) return;
   const readJson = name => {
     try { return JSON.parse(readFileSync(path.join(stateDir, name), 'utf8').replace(/^﻿/, '')); }
     catch { return null; }
   };
-  const modelSettings = readJson('model-settings.json');
-  if (modelSettings) api.settingSet('model-settings', modelSettings);
-  const pricing = readJson('pricing.json');
-  if (pricing) api.settingSet('pricing', pricing);
-  const keyManifest = readJson('azure-key-versions.json');
-  if (keyManifest) api.settingSet('azure-key-manifest', keyManifest);
   for (const k of readJson('api-keys.json')?.keys || []) api.guestUpsert(k);
-  const requests = readJson('azure-requests.json');
-  if (Array.isArray(requests)) for (const r of requests.reverse()) { try { api.upsertRequest(r); } catch {} }
-  const totals = readJson('usage-totals.json');
-  if (totals?.days) {
-    for (const [day, models] of Object.entries(totals.days)) for (const [model, u] of Object.entries(models)) {
-      try { api.importDay(day, model, u); } catch {}
-    }
-  }
-  const detailDir = path.join(stateDir, 'azure-request-details');
-  if (existsSync(detailDir)) {
-    for (const name of readdirSync(detailDir).slice(-60)) {
-      try {
-        const detail = JSON.parse(readFileSync(path.join(detailDir, name), 'utf8'));
-        if (detail?.id) api.saveDetail(detail.id, detail);
-      } catch {}
-    }
-  }
   api.settingSet('json-migrated', { at: new Date().toISOString() });
 }

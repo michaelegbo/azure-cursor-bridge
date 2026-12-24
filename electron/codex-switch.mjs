@@ -3,9 +3,13 @@ import path from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 
-const OWNER = 'azure_cursor_bridge_local';
-const BEGIN = '# Azure Cursor Bridge Codex toggle BEGIN';
-const END = '# Azure Cursor Bridge Codex toggle END';
+const OWNER = 'router_bridge_local';
+const BEGIN = '# Router Bridge Codex toggle BEGIN';
+const END = '# Router Bridge Codex toggle END';
+// Blocks written while the app was called Azure Cursor Bridge are still
+// recognised, so turning bridge mode off after the update restores settings.
+const MARKERS = [[BEGIN, END], ['# Azure Cursor Bridge Codex toggle BEGIN', '# Azure Cursor Bridge Codex toggle END']];
+const hasOwnedBlock = content => MARKERS.some(([begin]) => content.includes(begin));
 const KEYS = ['model', 'model_provider', 'model_catalog_json', 'service_tier'];
 const LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'];
 const quoted = value => `'${String(value).replaceAll("'", "''")}'`;
@@ -38,25 +42,27 @@ async function atomicWrite(target, value) {
   await rename(temp, target);
 }
 function removeOwnedBlock(content) {
-  const start = content.indexOf(BEGIN);
-  if (start < 0) throw Error('The managed Codex provider block is missing. No settings were changed.');
-  const end = content.indexOf(END, start);
+  const pair = MARKERS.find(([begin]) => content.includes(begin));
+  if (!pair) throw Error('The managed Codex provider block is missing. No settings were changed.');
+  const [begin, finish] = pair;
+  const start = content.indexOf(begin);
+  const end = content.indexOf(finish, start);
   if (end < 0) throw Error('The managed Codex provider block is incomplete. No settings were changed.');
-  return content.slice(0, start).trimEnd() + content.slice(end + END.length);
+  return content.slice(0, start).trimEnd() + content.slice(end + finish.length);
 }
 function templateFor(model, template, priority) {
   return {
     ...template,
     slug: model.id,
     display_name: model.label || model.id,
-    description: `${model.label || model.id} through the local Azure Cursor Bridge.`,
+    description: `${model.label || model.id} through the local Router Bridge.`,
     priority,
     default_reasoning_level: LEVELS.includes(model.defaultEffort) ? model.defaultEffort : 'medium',
     supported_reasoning_levels: template.supported_reasoning_levels.filter(level => LEVELS.includes(level.effort)),
     context_window: model.contextWindow || 200000,
     max_context_window: model.contextWindow || 200000,
     effective_context_window_percent: model.maxInputTokens ? Math.min(100, Math.floor(model.maxInputTokens * 100 / model.contextWindow)) : 95,
-    comp_hash: `azure-bridge-${model.id}`,
+    comp_hash: `router-bridge-${model.id}`,
   };
 }
 
@@ -70,7 +76,8 @@ export function createCodexSwitch({ codexHome = process.env.CODEX_HOME || path.j
     const content = await readFile(configPath, 'utf8');
     const saved = await readState();
     const provider = getTop(splitConfig(content).head, 'model_provider');
-    return { enabled: Boolean(saved && provider === line('model_provider', quoted(OWNER)) && content.includes(BEGIN)), managed: Boolean(saved) };
+    // Compared with what was applied, so a block from before the rename counts.
+    return { enabled: Boolean(saved && provider === (saved.applied?.model_provider ?? line('model_provider', quoted(OWNER))) && hasOwnedBlock(content)), managed: Boolean(saved) };
   }
   async function enable(models, port) {
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw Error('The local bridge port is invalid.');
@@ -81,12 +88,12 @@ export function createCodexSwitch({ codexHome = process.env.CODEX_HOME || path.j
     // An orphaned marker block with no saved state means a previous toggle was
     // interrupted or its state file was lost. The block is bridge-owned, so
     // reclaim it instead of refusing to switch.
-    if (content.includes(BEGIN)) content = removeOwnedBlock(content);
+    if (hasOwnedBlock(content)) content = removeOwnedBlock(content);
     const { newline, head, tail } = splitConfig(content);
     const previous = Object.fromEntries(KEYS.map(key => [key, getTop(head, key)]));
     const template = JSON.parse(await readFile(path.join(assetsDir, 'codex-model-template.json'), 'utf8').then(s => s.replace(/^\uFEFF/, '')));
     const catalog = { models: models.map((model, i) => templateFor(model, template, i + 1)) };
-    const chosen = models.find(model => model.id === 'azure-astra') || models[0];
+    const chosen = models.find(model => model.id === 'bridge-claude-opus') || models[0];
     const applied = {
       model: line('model', quoted(chosen.id)),
       model_provider: line('model_provider', quoted(OWNER)),
@@ -94,7 +101,7 @@ export function createCodexSwitch({ codexHome = process.env.CODEX_HOME || path.j
       service_tier: null,
     };
     for (const key of KEYS) setTop(head, key, applied[key]);
-    const owned = [BEGIN, `[model_providers.${OWNER}]`, 'name = "Azure Cursor Bridge (local)"', `base_url = "http://127.0.0.1:${port}/v1"`, 'wire_api = "responses"', '', `[model_providers.${OWNER}.auth]`, 'command = "powershell.exe"', `args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", ${quoted(keyPath)}]`, END].join(newline);
+    const owned = [BEGIN, `[model_providers.${OWNER}]`, 'name = "Router Bridge (local)"', `base_url = "http://127.0.0.1:${port}/v1"`, 'wire_api = "responses"', '', `[model_providers.${OWNER}.auth]`, 'command = "powershell.exe"', `args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", ${quoted(keyPath)}]`, END].join(newline);
     const next = [...head, ...tail].join(newline).trimEnd() + newline + newline + owned + newline;
     await atomicWrite(catalogPath, JSON.stringify(catalog, null, 2));
     await atomicWrite(statePath, JSON.stringify({ previous, applied, configPath }, null, 2));
@@ -115,7 +122,7 @@ export function createCodexSwitch({ codexHome = process.env.CODEX_HOME || path.j
     // every setting alone and just withdraw the bridge's own block and state.
     const takenOver = ['model_provider', 'model_catalog_json'].some(key => getTop(head, key) !== saved.applied[key]);
     if (takenOver) {
-      if (content.includes(BEGIN)) await atomicWrite(configPath, removeOwnedBlock(content).trimEnd() + newline);
+      if (hasOwnedBlock(content)) await atomicWrite(configPath, removeOwnedBlock(content).trimEnd() + newline);
       await atomicWrite(statePath, 'null');
       return { enabled: false, note: 'Another tool had changed the Codex provider, so the bridge only removed its own block and left your settings as they are.' };
     }

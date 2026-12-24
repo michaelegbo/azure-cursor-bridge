@@ -1,8 +1,12 @@
 import { spawn } from 'node:child_process';
-import { openSync, closeSync, existsSync } from 'node:fs';
+import { openSync, closeSync, existsSync, readFileSync } from 'node:fs';
 import { readFile, writeFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+
+// The proxy's /health names the service; versions named Azure Cursor Bridge
+// answered 'azure-cursor-bridge'.
+export const isBridgeHealth = r => r?.service === 'router-bridge' || r?.service === 'azure-cursor-bridge';
 
 // Cross-platform lifecycle manager. The proxy server runs on Electron's own
 // bundled Node (ELECTRON_RUN_AS_NODE), so no separate Node installation is
@@ -17,6 +21,8 @@ export function createRuntime({ stateDir, bridgeRoot, secrets, log, tunnelPrefs 
     throw Error('cloudflared is not bundled for this platform');
   };
   const statePath = name => path.join(stateDir, name);
+  let ownVersion = '';
+  try { ownVersion = JSON.parse(readFileSync(path.join(bridgeRoot, 'package.json'), 'utf8')).version || ''; } catch {}
 
   async function readJson(name) {
     try { return JSON.parse((await readFile(statePath(name), 'utf8')).replace(/^﻿/, '')); } catch { return null; }
@@ -34,16 +40,17 @@ export function createRuntime({ stateDir, bridgeRoot, secrets, log, tunnelPrefs 
     if (pid) { try { process.kill(pid); } catch {} }
     await rm(statePath(name), { force: true }).catch(() => {});
   }
-  async function health(port) {
+  async function healthInfo(port) {
     try {
       const r = await (await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(2000) })).json();
-      return r?.service === 'azure-cursor-bridge';
-    } catch { return false; }
+      return isBridgeHealth(r) ? r : null;
+    } catch { return null; }
   }
+  const health = async port => Boolean(await healthInfo(port));
   async function publicHealth(url) {
     try {
       const r = await (await fetch(`${url}/health`, { signal: AbortSignal.timeout(5000) })).json();
-      return r?.service === 'azure-cursor-bridge';
+      return isBridgeHealth(r);
     } catch { return false; }
   }
   function spawnLogged(file, args, extraEnv, outName, errName) {
@@ -67,12 +74,18 @@ export function createRuntime({ stateDir, bridgeRoot, secrets, log, tunnelPrefs 
   async function startProxy() {
     const config = await readJson('config.json');
     const port = config?.port || 17834;
-    if (await health(port)) return port;
-    const azureKey = (await secrets.get('azure-key')) || '';
+    const running = await healthInfo(port);
+    if (running && (!ownVersion || running.version === ownVersion)) return port;
+    if (running) {
+      // A proxy from another app version is still serving (it keeps running
+      // when the app closes, also across an update): replace it with this one.
+      log?.(`replacing running proxy ${running.version || '?'} with ${ownVersion}`);
+      await stopProxy();
+      if (await health(port)) return port; // could not stop it: keep serving with it
+    }
     const child = spawnLogged(process.execPath, [serverPath], {
       ELECTRON_RUN_AS_NODE: '1',
       CODEX_BRIDGE_STATE_DIR: stateDir,
-      AZURE_BRIDGE_KEY: azureKey,
     }, 'proxy.log', 'proxy-error.log');
     const deadline = Date.now() + 30000;
     while (Date.now() < deadline) {
@@ -138,8 +151,18 @@ export function createRuntime({ stateDir, bridgeRoot, secrets, log, tunnelPrefs 
   async function launchTunnel(kind, { named, token }) {
     const config = await readJson('config.json');
     let child, publicUrl;
+    // A tunnel Router Bridge created itself ("Connect Cloudflare") has no
+    // dashboard routing, so it is told where the bridge listens, and runs
+    // with the bridge's own cloudflared home so ~/.cloudflared is never read.
+    const appTunnel = kind === 'named' && named?.managed === 'app';
     if (kind === 'named') {
-      child = spawnLogged(cloudflaredPath(), ['tunnel', '--no-autoupdate', '--protocol', 'http2', 'run'], { TUNNEL_TOKEN: token }, 'tunnel.log', 'tunnel-error.log');
+      const args = ['tunnel', '--no-autoupdate', '--protocol', 'http2', 'run'];
+      const env = { TUNNEL_TOKEN: token };
+      if (appTunnel) {
+        args.push('--url', `http://127.0.0.1:${config?.port || 17834}`);
+        Object.assign(env, { HOME: statePath('cloudflare'), USERPROFILE: statePath('cloudflare') });
+      }
+      child = spawnLogged(cloudflaredPath(), args, env, 'tunnel.log', 'tunnel-error.log');
       publicUrl = `https://${named.hostname}`;
     } else {
       child = spawnLogged(cloudflaredPath(), ['tunnel', '--url', `http://127.0.0.1:${config?.port || 17834}`, '--protocol', 'http2', '--no-autoupdate'], {}, 'tunnel.log', 'tunnel-error.log');
@@ -157,7 +180,7 @@ export function createRuntime({ stateDir, bridgeRoot, secrets, log, tunnelPrefs 
     }
     await writeFile(statePath('tunnel.pid'), String(child.pid));
 
-    if (kind === 'named') {
+    if (kind === 'named' && !appTunnel) {
       // Permanent hostname: DNS already exists, so reachability is a hard gate.
       const deadline = Date.now() + 60000;
       let healthy = false;
@@ -168,8 +191,8 @@ export function createRuntime({ stateDir, bridgeRoot, secrets, log, tunnelPrefs 
       }
       if (!healthy) { try { child.kill(); } catch {} await rm(statePath('tunnel.pid'), { force: true }).catch(() => {}); throw Error(`The tunnel URL did not become reachable. See ${statePath('tunnel-error.log')}`); }
     } else {
-      // Quick tunnel: cloudflared logging a registered connection is the real
-      // success signal. The fresh hostname can take minutes to reach local
+      // Quick tunnel, or a hostname Router Bridge has just created: cloudflared
+      // logging a registered connection is the real success signal. The fresh hostname can take minutes to reach local
       // resolvers, so DNS/reachability below is best-effort, not a gate.
       const regDeadline = Date.now() + 45000;
       let registered = false;
@@ -181,7 +204,7 @@ export function createRuntime({ stateDir, bridgeRoot, secrets, log, tunnelPrefs 
       }
       if (!registered) { try { child.kill(); } catch {} await rm(statePath('tunnel.pid'), { force: true }).catch(() => {}); throw Error(`The tunnel did not connect to Cloudflare. See ${statePath('tunnel-error.log')}`); }
       const host = new URL(publicUrl).hostname;
-      const dnsDeadline = Date.now() + 120000;
+      const dnsDeadline = Date.now() + (appTunnel ? 60000 : 120000);
       while (Date.now() < dnsDeadline) {
         try {
           const doh = await (await fetch(`https://cloudflare-dns.com/dns-query?name=${host}&type=A`, { headers: { accept: 'application/dns-json' }, signal: AbortSignal.timeout(4000) })).json();
@@ -233,5 +256,5 @@ export function createRuntime({ stateDir, bridgeRoot, secrets, log, tunnelPrefs 
     return status;
   }
 
-  return { start, stop, startProxy, stopProxy, restartProxy, startTunnel, stopTunnel, restartTunnel, tunnelPlan, health, readJson };
+  return { start, stop, startProxy, stopProxy, restartProxy, startTunnel, stopTunnel, restartTunnel, tunnelPlan, health, readJson, cloudflaredPath };
 }

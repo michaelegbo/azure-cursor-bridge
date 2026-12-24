@@ -6,8 +6,8 @@ import { BridgeError } from './errors.mjs';
 // fit yet; once the oldest waiter has waited `agingMs`, nothing may pass it
 // until it fits, so large requests cannot starve. A request larger than the
 // whole budget is admitted alone when the budget is full. Deployments without
-// a budget (tokensPerMinute 0) are never queued. Azure's own 429s remain
-// authoritative: pause() holds a deployment's queue for the Retry-After time.
+// a budget (tokensPerMinute 0) are never queued. The upstream's own 429s
+// remain authoritative: pause() holds a deployment's queue for the Retry-After time.
 export function createTpmQueue({ now = () => Date.now(), agingMs = 10000, setTimer = setTimeout, clearTimer = clearTimeout } = {}) {
   const states = new Map();
   let nextId = 1;
@@ -27,8 +27,8 @@ export function createTpmQueue({ now = () => Date.now(), agingMs = 10000, setTim
       deployment, tokens: w.tokens, waitedMs, queued: waitedMs > 0, jumpedAhead: jumped,
       // Once the request finishes, charge what it really used (input plus
       // output) and return the rest of the reservation. Holding the full max
-      // output reservation measured stricter than Azure's own limiter (long
-      // queue waits with zero Azure 429s); Azure 429s still pause the queue.
+      // output reservation measured stricter than the upstream's own limiter (long
+      // queue waits with zero upstream 429s); upstream 429s still pause the queue.
       settle(actual) {
         const used = typeof actual === 'number' ? actual + (w.tokens - w.estimatedInputTokens) : (actual?.inputTokens || 0) + (actual?.outputTokens || 0);
         if (settled || !s || !(s.limit > 0) || !(used > 0)) return;

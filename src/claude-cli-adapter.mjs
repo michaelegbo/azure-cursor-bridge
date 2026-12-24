@@ -4,10 +4,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { BridgeError } from './errors.mjs';
-import { responsesToChat } from './azure-adapter.mjs';
-
-// Bridge effort levels -> Claude Code thinking budgets (MAX_THINKING_TOKENS).
-export const CLI_EFFORT_THINKING = { low: 0, medium: 4096, high: 16384, xhigh: 32768, max: 63999 };
+import { responsesToChat } from './convert.mjs';
 
 const CALL_OPEN = '<<<TOOL_CALL>>>';
 const CALL_CLOSE = '<<<END_TOOL_CALL>>>';
@@ -105,16 +102,19 @@ export async function runClaudeCli({ body, protocol, route, effort, sink, signal
   // --tools "" removes every Claude Code built-in tool: the model can only
   // "call" the emulated client tools above, and bridge callers can never
   // drive real tools on this machine.
-  const args = ['-p', '--model', route.deployment, '--output-format', 'stream-json', '--include-partial-messages', '--verbose', '--max-turns', '1', '--strict-mcp-config', '--restricted', '--tools', '', '--system-prompt-file', systemFile];
+  // The owner's own Claude Code setup stays out of bridge runs: no skills or
+  // slash commands, no MCP servers, no user-level settings or hooks (only the
+  // empty sandbox's project settings load), and nothing saved as a session.
+  const args = ['-p', '--model', route.deployment, '--output-format', 'stream-json', '--include-partial-messages', '--verbose', '--max-turns', '1', '--strict-mcp-config', '--restricted', '--tools', '', '--disable-slash-commands', '--no-session-persistence', '--setting-sources', 'project', '--system-prompt-file', systemFile];
   const cliEnv = { ...process.env, CLAUDE_CODE_DISABLE_AUTOUPDATE: '1' };
   if (configDir) cliEnv.CLAUDE_CONFIG_DIR = configDir;
-  if (route.deployment === 'claude-opus-5-5') {
-    // Opus 5.5 always uses adaptive thinking; effort is its thinking control.
-    args.push('--effort', effort || 'medium');
-    delete cliEnv.MAX_THINKING_TOKENS;
-  } else {
-    cliEnv.MAX_THINKING_TOKENS = String(CLI_EFFORT_THINKING[effort] ?? 16384);
-  }
+  // Current Claude models always think adaptively and effort is the control
+  // (--effort takes the bridge's five levels). An effort level or thinking
+  // budget from this computer's environment would override the request's, so
+  // both are dropped.
+  args.push('--effort', effort || 'medium');
+  delete cliEnv.MAX_THINKING_TOKENS;
+  delete cliEnv.CLAUDE_CODE_EFFORT_LEVEL;
   const child = spawn(exe, args, {
     cwd: workDir,
     env: cliEnv,
@@ -193,7 +193,7 @@ export async function runClaudeCli({ body, protocol, route, effort, sink, signal
         if (errorMessage && fullText && /max.?turns|Claude CLI request failed/i.test(errorMessage)) errorMessage = null;
         if (errorMessage) {
           const notLoggedIn = /not logged in|authentication/i.test(errorMessage);
-          reject(new BridgeError(notLoggedIn ? `The Claude account the bridge is set to use${configDir ? ` (${path.basename(configDir)})` : ''} is not logged in. Open the bridge app → Claude account and log in, or switch to another account.` : errorMessage, notLoggedIn ? 503 : 502));
+          reject(new BridgeError(notLoggedIn ? `The Claude account the bridge is set to use${configDir ? ` (${path.basename(configDir)})` : ''} is not logged in. Open Router Bridge → Accounts → Claude account and log in, or switch to another account.` : errorMessage, notLoggedIn ? 503 : 502));
         } else if (code !== 0 && !gotResult && !fullText) {
           reject(new BridgeError(`Claude CLI exited with code ${code}: ${stderrText.slice(0, 200)}`, 502));
         } else resolve();
@@ -212,7 +212,11 @@ export async function runClaudeCli({ body, protocol, route, effort, sink, signal
       if (match) { try { call = JSON.parse(match[0]); } catch {} }
     }
     if (call?.name) {
-      sink.tool({ callId: `call_${randomUUID().replaceAll('-', '').slice(0, 24)}`, name: String(call.name), arguments: call.arguments && typeof call.arguments === 'object' ? call.arguments : {} });
+      const callId = `call_${randomUUID().replaceAll('-', '').slice(0, 24)}`;
+      const args = call.arguments && typeof call.arguments === 'object' ? call.arguments : {};
+      const freeform = tools.find(t => (t.function?.name || t.name) === call.name)?.freeform;
+      if (freeform && sink.customTool) sink.customTool({ callId, name: String(call.name), input: typeof args.input === 'string' ? args.input : JSON.stringify(args) });
+      else sink.tool({ callId, name: String(call.name), arguments: args });
       sink.completeForTool();
       return;
     }

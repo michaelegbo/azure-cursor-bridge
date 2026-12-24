@@ -27,11 +27,8 @@ const check = (name, ok, detail = '') => { results.push({ name, ok }); log(ok ? 
 try {
   const win = await app.firstWindow();
   await win.waitForLoadState('domcontentloaded');
-  const snap = () => win.evaluate(() => window.azureBridge.snapshot());
-  await win.waitForSelector('#wizard:not([hidden])', { timeout: 15000 }).catch(() => {});
-  check('first-run wizard offers setup on a fresh install', await win.isVisible('#wizard'));
-  await win.screenshot({ path: path.join(shots, '1-wizard.png') });
-  await win.click('#wiz-skip');
+  const snap = () => win.evaluate(() => window.bridge.snapshot());
+  check('window is titled Router Bridge', /Router Bridge/.test(await win.title()), await win.title());
 
   let s;
   // A brand-new temporary URL can take a few minutes to resolve.
@@ -41,7 +38,7 @@ try {
   check('no tunnel configured → temporary public URL', s.mode === 'quick' && /trycloudflare\.com\/v1$/.test(s.baseUrl), s.baseUrl || s.tunnel?.error);
   if (s.baseUrl) {
     let ok = false;
-    for (let i = 0; i < 20 && !ok; i++) { try { ok = (await (await fetch(s.baseUrl.replace(/\/v1$/, '/health'), { signal: AbortSignal.timeout(5000) })).json()).service === 'azure-cursor-bridge'; } catch { await sleep(3000); } }
+    for (let i = 0; i < 20 && !ok; i++) { try { ok = (await (await fetch(s.baseUrl.replace(/\/v1$/, '/health'), { signal: AbortSignal.timeout(5000) })).json()).service === 'router-bridge'; } catch { await sleep(3000); } }
     check('temporary public URL reaches the bridge', ok);
   }
   const showPage = async page => { await win.click(`#nav button[data-page="${page}"]`); await sleep(400); };
@@ -53,14 +50,14 @@ try {
   for (let i = 0; i < 20 && !(s.claudeCli?.checked && s.chatgpt?.checked); i++) { await sleep(1000); s = await snap(); }
   check('Claude panel shows the signed-in account', !s.claudeCli.loggedIn || Boolean(s.claudeCli.account?.email), s.claudeCli.account?.email || 'not signed in');
   check('ChatGPT panel shows the signed-in account and plan', !s.chatgpt.loggedIn || Boolean(s.chatgpt.account?.email && s.chatgpt.account?.plan), `${s.chatgpt.account?.email || 'not signed in'} · ${s.chatgpt.account?.plan || ''}`);
-  await showPage('overview');
+  await showPage('accounts');
   check('plan switchers list the signed-in plans', (await win.locator('#claude-plan option').count()) >= 1 && (await win.locator('#chatgpt-plan option').count()) >= 1);
   await win.locator('#chatgpt-plan').scrollIntoViewIfNeeded();
   await sleep(500);
   await win.screenshot({ path: path.join(shots, '2b-accounts.png') });
 
   // Model cards save the reasoning mode as soon as it changes.
-  await showPage('overview');
+  await showPage('models');
   await win.selectOption('#effort-bridge-claude-haiku', 'high');
   for (let i = 0; i < 20 && s.models.find(m => m.id === 'bridge-claude-haiku')?.defaultEffort !== 'high'; i++) { await sleep(500); s = await snap(); }
   check('changing a card’s reasoning mode saves it immediately', s.models.find(m => m.id === 'bridge-claude-haiku')?.defaultEffort === 'high');
@@ -74,8 +71,23 @@ try {
     check(`${model} answers on a fresh install`, r.status === 200 && /fresh-install-ok/.test(j?.choices?.[0]?.message?.content || ''), `${r.status} ${j?.choices?.[0]?.message?.content || j?.error?.message || ''}`.slice(0, 160));
   }
 
+  // Access keys: a temporary key works until its end time, sees only the
+  // Claude models, can be shown in full, and is gone once its time is up.
+  const temp = await win.evaluate(() => window.bridge.keys({ action: 'create', label: 'E2E', until: new Date(Date.now() + 70000).toISOString() }));
+  check('a temporary key is created with its setup details', temp.created?.kind === 'temporary' && temp.created.key?.startsWith('ccp_') && temp.created.models.every(m => !m.startsWith('bridge-chatgpt')), temp.message);
+  const shown = await win.evaluate(id => window.bridge.keys({ action: 'reveal', id }), temp.created.id);
+  check('Show reveals the full key', shown.key === temp.created.key);
+  const guestModels = await (await fetch(`http://127.0.0.1:${port}/v1/models`, { headers: { authorization: `Bearer ${temp.created.key}` } })).json();
+  check('a temporary key lists only the Claude models', guestModels.data?.length > 0 && guestModels.data.every(m => m.owned_by === 'anthropic'), String(guestModels.data?.length));
+  await showPage('access');
+  await win.screenshot({ path: path.join(shots, '2e-access-keys.png'), fullPage: true });
+  await sleep(72000);
+  const expired = await fetch(`http://127.0.0.1:${port}/v1/models`, { headers: { authorization: `Bearer ${temp.created.key}` } });
+  s = await snap();
+  check('after its end time the temporary key is refused and deleted', expired.status === 401 && !s.apiKeys.some(k => k.id === temp.created.id), String(expired.status));
+
   // Bloat remover: a long conversation is trimmed before it goes upstream.
-  await win.evaluate(() => window.azureBridge.appSettings({ bloatLevel: 'aggressive' }));
+  await win.evaluate(() => window.bridge.appSettings({ bloatLevel: 'aggressive' }));
   const fileText = (name, n) => Array.from({ length: n }, (_, j) => `${name}:${j} const v${j} = ${j * 7};`).join('\n');
   const messages = [{ role: 'system', content: 'You are a coding assistant.' }];
   for (let i = 0; i < 10; i++) {
@@ -90,7 +102,7 @@ try {
   check('a long conversation still gets its answer with the bloat remover on', trimmedReply.status === 200 && /trimmed-ok/.test(trimmedJson?.choices?.[0]?.message?.content || ''), `${trimmedReply.status} ${trimmedJson?.choices?.[0]?.message?.content || trimmedJson?.error?.message || ''}`.slice(0, 120));
   s = await snap();
   const trimmedRow = s.requests.find(r => r.model === 'bridge-claude-haiku' && r.client === 'Verification');
-  const detail = trimmedRow ? await win.evaluate(id => window.azureBridge.requestDetail(id), trimmedRow.id) : null;
+  const detail = trimmedRow ? await win.evaluate(id => window.bridge.requestDetail(id), trimmedRow.id) : null;
   check('the request breakdown shows what the bloat remover removed', detail?.trim?.level === 'aggressive' && detail.trim.afterChars < detail.trim.beforeChars / 2, detail?.trim ? `${detail.trim.beforeChars} → ${detail.trim.afterChars} chars, ${detail.trim.shortened} shortened` : 'no trim stats');
   await showPage('requests');
   await sleep(800);
@@ -103,22 +115,22 @@ try {
   await win.screenshot({ path: path.join(shots, '3-settings.png'), fullPage: true });
   check('settings shows the database location', (await win.textContent('#data-file')).includes(stateDir));
 
-  const off = await win.evaluate(() => window.azureBridge.tunnel({ action: 'save', mode: 'off', fallback: true }));
+  const off = await win.evaluate(() => window.bridge.tunnel({ action: 'save', mode: 'off', fallback: true }));
   s = await snap();
   check('public URL can be turned off', s.mode === 'off' && !s.baseUrl, off.message);
-  const named = await win.evaluate(() => window.azureBridge.tunnel({ action: 'save', mode: 'named', hostname: 'bridge.example.com', fallback: true }).then(r => r.message, e => e.message));
+  const named = await win.evaluate(() => window.bridge.tunnel({ action: 'save', mode: 'named', hostname: 'bridge.example.com', fallback: true }).then(r => r.message, e => e.message));
   check('own tunnel without a token is refused with guidance', /enter both its public hostname and its tunnel token/.test(named), named);
 
   const newPort = port + 1;
-  const moved = await win.evaluate(p => window.azureBridge.server({ action: 'port', port: p }), newPort);
+  const moved = await win.evaluate(p => window.bridge.server({ action: 'port', port: p }), newPort);
   s = await snap();
   check('port can be changed from Settings', s.running && s.localUrl === `http://127.0.0.1:${newPort}/v1`, moved.message);
 
-  const saved = await win.evaluate(() => window.azureBridge.appSettings({ requestHistoryLimit: 200, breakdownLimit: 20 }));
+  const saved = await win.evaluate(() => window.bridge.appSettings({ requestHistoryLimit: 200, breakdownLimit: 20 }));
   s = await snap();
   check('history limits are configurable', s.appSettings.requestHistoryLimit === 200 && s.appSettings.breakdownLimit === 20, saved.message);
 
-  const cleared = await win.evaluate(() => window.azureBridge.data({ action: 'clear', parts: ['requests', 'usage', 'preferences', 'models'] }));
+  const cleared = await win.evaluate(() => window.bridge.data({ action: 'clear', parts: ['requests', 'queue', 'preferences', 'models'] }));
   s = await snap();
   check('clear + reset to defaults works', s.appSettings.requestHistoryLimit === 500 && s.appSettings.tunnelMode === 'auto' && s.data.requests === 0, cleared.message);
   for (let i = 0; i < 90 && !(s.baseUrl && !s.busy); i++) { await sleep(1000); s = await snap(); }
