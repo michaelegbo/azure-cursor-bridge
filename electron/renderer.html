@@ -143,11 +143,11 @@
      <label for="claude-plan" style="margin-top:14px">Plan in use</label>
      <select id="claude-plan" aria-describedby="claude-switch-note"></select>
      <p class="pending-plans" id="claude-pending" hidden></p>
-     <div class="actions"><button class="btn primary" id="claude-login" hidden>Log in with Claude</button><button class="btn" id="claude-add"><i class="ic" data-icon="plus"></i>Sign in to another plan</button><button class="btn" id="claude-relogin" type="button">Log in again</button><button class="btn danger" id="claude-remove" type="button">Remove this plan</button><a class="btn ghost" id="claude-get" href="#" hidden><i class="ic" data-icon="external"></i>Get Claude Code</a></div>
+     <div class="actions"><button class="btn primary" id="claude-login" hidden>Log in with Claude</button><button class="btn" id="claude-add"><i class="ic" data-icon="plus"></i>Sign in to another plan</button><button class="btn" id="claude-relogin" type="button">Log in again</button><button class="btn danger" id="claude-signout" type="button" hidden>Sign out</button><a class="btn ghost" id="claude-get" href="#" hidden><i class="ic" data-icon="external"></i>Get Claude Code</a></div>
      <div id="claude-message" class="inline-msg" role="status"></div>
      <details class="more"><summary>How Claude models work</summary>
       <p>Models on the <b>Claude CLI</b> protocol run on this computer through the Claude Code CLI with your Claude subscription. Client tool calling (Cursor agent mode, Codex) works through structured tool-call emulation; Claude Code’s own local tools stay switched off.</p>
-      <p class="fast-note" id="claude-switch-note">One plan is used at a time. Team and personal plans are separate logins: use “Sign in to another plan” once and pick the other account or organization in the browser. After that, switching is one choice in the list and applies from the next request. Switching never signs Claude Code out.</p>
+      <p class="fast-note" id="claude-switch-note">One plan is used at a time. Team and personal plans are separate logins: use “Sign in to another plan” once and pick the other account or organization in the browser. After that, switching is one choice in the list and applies from the next request. Switching never signs Claude Code out. “Sign out” stops the bridge using the plan; Claude Code itself stays signed in unless you tick the box that signs it out too.</p>
      </details>
     </section>
     <section class="card" id="chatgpt-card">
@@ -160,11 +160,11 @@
      <label for="chatgpt-plan" style="margin-top:14px">Plan in use</label>
      <select id="chatgpt-plan" aria-describedby="chatgpt-switch-note"></select>
      <p class="pending-plans" id="chatgpt-pending" hidden></p>
-     <div class="actions"><button class="btn primary" id="chatgpt-login" hidden>Log in with ChatGPT</button><button class="btn" id="chatgpt-add"><i class="ic" data-icon="plus"></i>Sign in to another plan</button><button class="btn" id="chatgpt-relogin" type="button">Log in again</button><button class="btn danger" id="chatgpt-remove" type="button">Remove this plan</button><a class="btn ghost" id="chatgpt-get" href="#" hidden><i class="ic" data-icon="external"></i>Get Codex</a></div>
+     <div class="actions"><button class="btn primary" id="chatgpt-login" hidden>Log in with ChatGPT</button><button class="btn" id="chatgpt-add"><i class="ic" data-icon="plus"></i>Sign in to another plan</button><button class="btn" id="chatgpt-relogin" type="button">Log in again</button><button class="btn danger" id="chatgpt-signout" type="button" hidden>Sign out</button><a class="btn ghost" id="chatgpt-get" href="#" hidden><i class="ic" data-icon="external"></i>Get Codex</a></div>
      <div id="chatgpt-message" class="inline-msg" role="status"></div>
      <details class="more"><summary>How ChatGPT models work</summary>
       <p>Models on the <b>ChatGPT plan</b> protocol run on this computer through the Codex CLI with your ChatGPT sign-in (Plus, Pro, Business…). Every Codex tool is switched off for bridge requests, so they can never run commands or read files here. Because a ChatGPT plan is personal, these models accept only your <b>owner key</b>, not guest or temporary keys.</p>
-      <p class="fast-note" id="chatgpt-switch-note">One plan is used at a time. To use another ChatGPT plan (for example a work Business plan next to a personal Pro plan), use “Sign in to another plan” once and pick that account or workspace in the browser. Switching never signs the Codex app out.</p>
+      <p class="fast-note" id="chatgpt-switch-note">One plan is used at a time. To use another ChatGPT plan (for example a work Business plan next to a personal Pro plan), use “Sign in to another plan” once and pick that account or workspace in the browser. Switching never signs the Codex app out. “Sign out” stops the bridge using the plan; Codex itself stays signed in unless you tick the box that signs it out too.</p>
      </details>
     </section>
    </div>

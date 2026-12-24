@@ -9,6 +9,7 @@ import { randomUUID, randomBytes } from 'node:crypto';
 import { createSecrets } from './secrets.mjs';
 import { createRuntime, isBridgeHealth } from './runtime.mjs';
 import { createCodexSwitch } from './codex-switch.mjs';
+import { createCliAccounts } from './cli-accounts.mjs';
 import { createCloudflareConnect, HOSTNAME, TUNNEL_TOKEN, LOGIN_URL } from './cloudflare-connect.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -27,6 +28,7 @@ const { EFFORTS, MODEL_ID, EFFORT_SUFFIX, PROTOCOLS, DEFAULTS_VERSION, buildRegi
 const { codexCliPath, chatgptAccountDir, activeCodexHome } = await import(pathToFileURL(path.join(bridgeRoot, 'src/chatgpt-cli-adapter.mjs')).href);
 const { claudeAccountDir, claudeCliPath: findClaudeCli } = await import(pathToFileURL(path.join(bridgeRoot, 'src/claude-cli-adapter.mjs')).href);
 const { appSettings, normalizeAppSettings, DEFAULT_CUSTOM_MODELS, BLOAT_LEVEL_IDS, OPTIMIZER_LEVEL_IDS } = await import(pathToFileURL(path.join(bridgeRoot, 'src/app-settings.mjs')).href);
+const { SIGNED_OUT } = await import(pathToFileURL(path.join(bridgeRoot, 'src/accounts.mjs')).href);
 const { openDb } = await import(pathToFileURL(path.join(bridgeRoot, 'src/db.mjs')).href);
 
 let win;
@@ -609,11 +611,6 @@ ipcMain.handle('bridge:keys', async (_e, cmd) => {
 // CLI locations: a path set in Settings → Tools wins, else auto-detected.
 const claudeExe = () => findClaudeCli(appSettings(db).claudeCliPath);
 const codexExe = () => codexCliPath(appSettings(db).codexCliPath);
-// Saved subscription accounts for the Claude CLI (Claude plans) and the Codex
-// CLI (ChatGPT plans). 'default' is this computer's own CLI login; every other
-// account keeps a separate login in its own folder under the state dir
-// (selected with the CLI's config-dir variable), so adding or switching never
-// signs Claude Code or the Codex app out. The proxy uses the active account.
 const execFileP = async (file, args, env) => {
   const { execFile } = await import('node:child_process');
   return new Promise(resolve => execFile(file, args, { windowsHide: true, timeout: 15000, env }, (err, stdout, stderr) => resolve({ err, stdout: String(stdout || ''), stderr: String(stderr || '') })));
@@ -631,119 +628,13 @@ async function openTerminal(title, bin, args, extraEnv) {
     spawn('x-terminal-emulator', ['-e', 'env', ...Object.entries(extraEnv).map(([k, v]) => `${k}=${v}`), bin, ...args], { detached: true, env }).unref();
   }
 }
-function createCliAccounts({ key, name, envVar, dirFor, exe, notFound, readStatus, loginArgs, logoutArgs }) {
-  const cache = new Map();
-  const saved = () => (db.settingGet(`${key}-accounts`) || []).filter(a => a && dirFor(a.id));
-  const all = () => [{ id: 'default', label: 'This computer' }, ...saved()];
-  const activeId = () => {
-    const id = db.settingGet(`${key}-account-active`) || 'default';
-    return all().some(a => a.id === id) ? id : 'default';
-  };
-  const extraEnv = id => (dirFor(id) ? { [envVar]: dirFor(id) } : {});
-  const found = () => { const bin = exe(); return bin && existsSync(bin) ? bin : null; };
-  // The CLI's own status command is authoritative. Cached and refreshed
-  // off-thread; polled faster while a login terminal is open.
-  function auth(id) {
-    let c = cache.get(id);
-    if (!c) cache.set(id, c = { at: 0, checked: false, checking: false, loggedIn: false, account: null, watchUntil: 0, watchFrom: '' });
-    const ttl = Date.now() < c.watchUntil ? 4000 : 30000;
-    const bin = found();
-    if (bin && Date.now() - c.at > ttl && !c.checking) {
-      c.checking = true;
-      readStatus(bin, { ...process.env, ...extraEnv(id) }, id).then(r => {
-        c.loggedIn = Boolean(r.loggedIn);
-        c.account = r.loggedIn ? r.account : null;
-        c.checked = true;
-        if (c.watchUntil && JSON.stringify(c.account) !== c.watchFrom) c.watchUntil = 0;
-      }).catch(() => {}).finally(() => { c.at = Date.now(); c.checking = false; });
-    }
-    return c;
-  }
-  function summary() {
-    const active = activeId();
-    const accounts = all().map(a => {
-      const c = auth(a.id);
-      return { id: a.id, label: a.label, active: a.id === active, checked: c.checked, loggedIn: c.loggedIn, account: c.account };
-    });
-    const current = accounts.find(a => a.active);
-    return { installed: Boolean(found()), checked: current.checked, loggedIn: current.loggedIn, account: current.account, active, activeLabel: current.label, accounts };
-  }
-  async function openLogin(id) {
-    const bin = found();
-    if (!bin) throw Error(notFound());
-    await openTerminal(`Log in with ${name}${dirFor(id) ? ` (${id})` : ''}`, bin, loginArgs, extraEnv(id));
-    const c = auth(id);
-    c.watchFrom = JSON.stringify(c.account);
-    c.watchUntil = Date.now() + 10 * 60000;
-    c.at = 0;
-  }
-  // Sign a saved (non-default) account out and delete its local login folder.
-  async function removeLogin(id) {
-    const dir = dirFor(id);
-    if (!dir) return;
-    const bin = found();
-    if (bin) await execFileP(bin, logoutArgs, { ...process.env, ...extraEnv(id) });
-    await rm(dir, { recursive: true, force: true });
-    cache.delete(id);
-  }
-  async function removeAll() {
-    for (const a of saved()) await removeLogin(a.id);
-    db.settingDelete(`${key}-accounts`);
-    db.settingDelete(`${key}-account-active`);
-  }
-  async function handle(request) {
-    const { action, id, label } = request || {};
-    const list = saved();
-    if (action === 'login-active') {
-      await openLogin(activeId());
-      return { message: `A terminal opened with the ${name} login — ${LOGIN_HINT} ${name} models work as soon as you are signed in.` };
-    }
-    if (action === 'add') {
-      if (!found()) throw Error(notFound());
-      // The panel names each plan from its signed-in account; this label is
-      // only the fallback until the login completes.
-      const label2 = String(label || '').trim().slice(0, 40) || `Plan ${list.length + 2}`;
-      const base = label2.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 30) || 'plan';
-      let newId = base;
-      for (let n = 2; all().some(a => a.id === newId); n++) newId = `${base}-${n}`;
-      await mkdir(dirFor(newId), { recursive: true });
-      db.settingSet(`${key}-accounts`, [...list, { id: newId, label: label2 }]);
-      await openLogin(newId);
-      return { message: `A terminal opened to sign in to another ${name} plan — ${LOGIN_HINT} When you are signed in it appears under “Plan in use”; pick it there to switch.` };
-    }
-    const account = all().find(a => a.id === id);
-    if (!account) throw Error(`Unknown ${name} account`);
-    if (action === 'use') {
-      const c = auth(account.id);
-      if (!c.loggedIn) throw Error(`“${account.label}” is not signed in yet — press Log in on it first.`);
-      db.settingSet(`${key}-account-active`, account.id);
-      const who = [c.account?.email, c.account?.org, c.account?.plan && `${c.account.plan} plan`].filter(Boolean).join(' · ');
-      return { message: `${name} models now run on ${who || `“${account.label}”`} from the next request — no restart needed.` };
-    }
-    if (action === 'login') {
-      await openLogin(account.id);
-      return { message: `A terminal opened to sign in “${account.label}” — ${LOGIN_HINT}` };
-    }
-    if (action === 'remove') {
-      if (account.id === 'default') throw Error(`This computer’s own ${name} login cannot be removed here.`);
-      await removeLogin(account.id);
-      db.settingSet(`${key}-accounts`, list.filter(a => a.id !== account.id));
-      const wasActive = db.settingGet(`${key}-account-active`) === account.id;
-      if (wasActive) db.settingSet(`${key}-account-active`, 'default');
-      return { message: `Removed “${account.label}”.${wasActive ? ` ${name} models are back on this computer’s own login.` : ''}` };
-    }
-    throw Error(`Unknown ${name} account action`);
-  }
-  return { summary, handle, removeAll, clearCache: () => cache.clear() };
-}
-
 const CLAUDE_INSTALL = process.platform === 'win32'
   ? 'Install it first: in PowerShell run  irm https://claude.ai/install.ps1 | iex'
   : 'Install it first: in a terminal run  curl -fsSL https://claude.ai/install.sh | bash';
-const LOGIN_HINT = 'finish signing in there (it opens your browser; choose the account or organization you want).';
-
+const accountDeps = { db: { settingGet: k => db.settingGet(k), settingSet: (k, v) => db.settingSet(k, v), settingDelete: k => db.settingDelete(k) }, run: execFileP, openTerminal, signedOutId: SIGNED_OUT };
 const claudeAccounts = createCliAccounts({
-  key: 'claude', name: 'Claude', envVar: 'CLAUDE_CONFIG_DIR',
+  ...accountDeps,
+  key: 'claude', name: 'Claude', cli: 'Claude Code', envVar: 'CLAUDE_CONFIG_DIR',
   dirFor: id => claudeAccountDir(state, id),
   exe: claudeExe,
   notFound: () => `The Claude CLI was not found. ${CLAUDE_INSTALL} — or set its location in Settings → Tools.`,
@@ -768,7 +659,8 @@ function codexAccountInfo(home) {
   } catch { return { email: '', plan: '', activeUntil: '' }; }
 }
 const chatgptAccounts = createCliAccounts({
-  key: 'chatgpt', name: 'ChatGPT', envVar: 'CODEX_HOME',
+  ...accountDeps,
+  key: 'chatgpt', name: 'ChatGPT', cli: 'Codex', envVar: 'CODEX_HOME',
   dirFor: id => chatgptAccountDir(state, id),
   exe: codexExe,
   notFound: () => 'The Codex CLI was not found. Install the Codex app (or `npm i -g @openai/codex`) — or set its location in Settings → Tools.',

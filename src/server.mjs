@@ -9,6 +9,7 @@ import { BridgeError } from './errors.mjs';
 import { EFFORTS, DEFAULT_MODELS, buildRegistry, routeModel, resolveEffort, outputLimit, chatgptCatalog } from './models.mjs';
 import { runClaudeCli, activeClaudeConfigDir } from './claude-cli-adapter.mjs';
 import { runChatgptCli, activeCodexHome } from './chatgpt-cli-adapter.mjs';
+import { assertPlanInUse } from './accounts.mjs';
 import { createTpmQueue } from './rate-limiter.mjs';
 import { openDb } from './db.mjs';
 import { appSettings } from './app-settings.mjs';
@@ -185,6 +186,7 @@ const server = http.createServer(async (req, res) => {
     let ticket = null;
     db.upsertRequest(entry);
     recordDetail(entry, body, req);
+    assertPlanInUse(db, route.protocol);
     const abort = new AbortController(); res.on('close', () => { if (!res.writableEnded) abort.abort(); });
     sink = createSink(protocol, res, { stream: Boolean(body.stream), onLifecycle: ({ status, error }) => {
       entry.status = status; entry.durationMs = Date.now() - started; entry.usage = sink.session?.usage;
@@ -258,6 +260,7 @@ const server = http.createServer(async (req, res) => {
       entry.status = 'running';
       started = Date.now();
       try { db.upsertRequest(entry); } catch {}
+      assertPlanInUse(db, route.protocol); // it may have waited in the queue since the first check
       if (route.protocol === 'claude-cli') await runClaudeCli({ body, protocol, route, effort, sink, signal: abort.signal, stateDir, configDir: activeClaudeConfigDir(db, stateDir), cliPath: prefs.claudeCliPath });
       else await runChatgptCli({ body, protocol, route, effort, sink, signal: abort.signal, stateDir, cliPath: prefs.codexCliPath, codexHome: activeCodexHome(db, stateDir) });
     } finally { clearInterval(heartbeat); clearTimeout(holdOpen); }

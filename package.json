@@ -1,6 +1,6 @@
 {
   "name": "router-bridge",
-  "version": "4.0.0",
+  "version": "4.0.1",
   "private": true,
   "type": "module",
   "description": "OpenAI-compatible bridge from Cursor, Codex and other clients to your Claude subscription and ChatGPT plan, with a prompt optimizer",

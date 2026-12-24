@@ -1,6 +1,6 @@
 {
     "name":  "router-bridge-desktop",
-    "version":  "4.0.0",
+    "version":  "4.0.1",
     "description":  "Router Bridge desktop app: your Claude and ChatGPT plans behind an OpenAI-compatible API",
     "author":  "Local installation",
     "private":  true,

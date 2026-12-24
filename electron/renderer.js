@@ -244,7 +244,7 @@ function renderGlance(s){
   const id=`glance-${kind}`,acc=a.loggedIn&&a.account;
   if(!a.installed)put(id,`${ACCOUNT_KINDS[kind].cli} is not installed`,'warn');
   else if(acc)put(id,[ACCOUNT_KINDS[kind].plan(acc),acc.email].filter(x=>x&&x!=='—').join(' · ')||'Signed in','ok');
-  else put(id,a.checked?'Not signed in':'Checking…',a.checked?'warn':'');
+  else put(id,a.signedOut?'Signed out':a.checked?'Not signed in':'Checking…',a.checked?'warn':'');
  }
  const ms=s.models||[];
  put('glance-models',`${ms.filter(m=>m.protocol!=='chatgpt').length} Claude · ${ms.filter(m=>m.protocol==='chatgpt').length} ChatGPT`);
@@ -398,8 +398,8 @@ const chatgptPlan=a=>{
  return (planLabel(a)||'—')+until;
 };
 const ACCOUNT_KINDS={
- claude:{name:'Claude',cli:'Claude Code',link:'claudeCode',call:r=>window.bridge.claudeAccount(r),plan:claudeOrgPlan,via:a=>a.method&&a.method!=='claude.ai'?` · via ${a.method}`:''},
- chatgpt:{name:'ChatGPT',cli:'Codex',link:'codex',call:r=>window.bridge.chatgptAccount(r),plan:chatgptPlan,via:()=>''},
+ claude:{name:'Claude',cli:'Claude Code',signOutToo:'Also sign Claude Code out on this computer',link:'claudeCode',call:r=>window.bridge.claudeAccount(r),plan:claudeOrgPlan,via:a=>a.method&&a.method!=='claude.ai'?` · via ${a.method}`:''},
+ chatgpt:{name:'ChatGPT',cli:'Codex',signOutToo:'Also sign Codex out on this computer (the Codex app and CLI)',link:'codex',call:r=>window.bridge.chatgptAccount(r),plan:chatgptPlan,via:()=>''},
 };
 async function accountAction(kind,request,btn){
  return busy(btn,async()=>{
@@ -419,28 +419,35 @@ function renderAccountPanel(kind,s){
  if(!s)return;
  accountState[kind]=s;
  const k=ACCOUNT_KINDS[kind];
- const a=s.loggedIn&&s.account;
- $(`${kind}-account`).textContent=a?(a.email||'(email not reported)')+k.via(a):s.checked?'not signed in':'checking…';
+ const a=s.loggedIn&&s.account,out=Boolean(s.signedOut),accounts=s.accounts||[];
+ const own=accounts.find(x=>x.id==='default');
+ $(`${kind}-account`).textContent=a?(a.email||'(email not reported)')+k.via(a):out?'signed out':s.checked?'not signed in':'checking…';
  $(`${kind}-org`).textContent=k.plan(a);
  const pill=$(`${kind}-pill`);
  if(!s.installed&&s.checked!==false){pill.textContent='Not installed';pill.className='pill bad';}
  else if(a){pill.textContent='Signed in';pill.className='pill ok';}
+ else if(out){pill.textContent='Signed out';pill.className='pill warn';}
  else if(s.checked){pill.textContent='Not signed in';pill.className='pill warn';}
  else{pill.textContent='Checking';pill.className='pill';}
- $(`${kind}-login`).hidden=!s.installed||!s.checked||s.loggedIn;
+ const login=$(`${kind}-login`),back=out&&own?.loggedIn;
+ login.hidden=!s.installed||!s.checked||s.loggedIn;
+ login.textContent=back?'Sign back in':`Log in with ${k.name}`;
+ login.title=back?`Uses this computer’s ${k.cli} login${own.account?.email?`: ${own.account.email}`:''}`:'';
  $(`${kind}-get`).hidden=Boolean(s.installed);
- const accounts=s.accounts||[];
  const choices=accounts.filter(x=>x.loggedIn||x.active);
- const pending=accounts.filter(x=>!x.loggedIn&&!x.active&&x.checked);
+ const pending=accounts.filter(x=>!x.loggedIn&&!x.active&&x.checked&&!(out&&x.id==='default'));
  const sel=$(`${kind}-plan`);
  if(document.activeElement!==sel){
-  const sig=JSON.stringify(choices.map(x=>[x.id,x.loggedIn,x.account]));
-  if(sel.dataset.sig!==sig){sel.dataset.sig=sig;sel.replaceChildren(...choices.map(x=>el('option',{value:x.id,text:describePlan(kind,x)})));}
+  const sig=JSON.stringify([out,choices.map(x=>[x.id,x.loggedIn,x.account])]);
+  if(sel.dataset.sig!==sig){sel.dataset.sig=sig;sel.replaceChildren(...(out?[el('option',{value:s.active,text:choices.length?'Signed out: choose a plan to use':'Signed out: no plan in use'})]:[]),...choices.map(x=>el('option',{value:x.id,text:describePlan(kind,x)})));}
   sel.value=s.active;
  }
- sel.disabled=choices.length<2;
- $(`${kind}-remove`).disabled=s.active==='default';
- $(`${kind}-relogin`).disabled=!s.installed;
+ sel.disabled=!choices.some(x=>!x.active);
+ // A plan whose sign-in was never finished has nothing to sign out of: it can only be removed.
+ const unfinished=!out&&!s.loggedIn&&s.checked&&s.active!=='default',signout=$(`${kind}-signout`);
+ signout.hidden=!s.loggedIn&&!unfinished;
+ signout.textContent=unfinished?'Remove this plan':'Sign out';
+ $(`${kind}-relogin`).hidden=!s.installed||!s.loggedIn;
  $(`${kind}-add`).disabled=!s.installed;
  const box=$(`${kind}-pending`);
  const psig=JSON.stringify(pending.map(x=>x.id));
@@ -453,9 +460,10 @@ function renderAccountPanel(kind,s){
    for(const p of pending){
     const finish=el('button',{class:'btn sm',text:'Finish sign-in'});
     finish.addEventListener('click',()=>accountAction(kind,{action:'login',id:p.id},finish));
-    const drop=el('button',{class:'btn sm ghost',text:'Remove'});
-    drop.addEventListener('click',()=>accountAction(kind,{action:'remove',id:p.id},drop));
-    box.append(el('b',{text:p.label}),finish,drop,' ');
+    // This computer's own login is not a saved plan, so there is nothing to remove.
+    const drop=p.id==='default'?null:el('button',{class:'btn sm ghost',text:'Remove'});
+    drop?.addEventListener('click',()=>accountAction(kind,{action:'remove',id:p.id},drop));
+    box.append(...[el('b',{text:p.label}),finish,drop,' '].filter(Boolean));
    }
   }
  }
@@ -476,10 +484,20 @@ for(const kind of Object.keys(ACCOUNT_KINDS)){
   if(s.active==='default'&&s.loggedIn&&!await ask({title:'Log in again here?',body:`This also changes the account ${k.cli} itself uses on this computer. To add another plan without changing that, use “Sign in to another plan” instead.`,ok:'Log in again'}))return;
   accountAction(kind,{action:'login',id:s.active},btn);
  });
- $(`${kind}-remove`).addEventListener('click',async e=>{
+ $(`${kind}-signout`).addEventListener('click',async e=>{
   const s=accountState[kind],btn=e.currentTarget;
-  if(!s||s.active==='default')return;
-  if(await ask({title:`Remove this ${k.name} plan?`,body:`It is signed out and its login is deleted from this computer, and the bridge goes back to this computer’s own ${k.cli} login.`,ok:'Remove plan',danger:true}))accountAction(kind,{action:'remove',id:s.active},btn);
+  if(!s||s.signedOut)return;
+  if(!s.loggedIn){
+   if(await ask({title:`Remove this ${k.name} plan?`,body:'It isn’t signed in. Its saved login folder is deleted, and you then choose which plan to use.',ok:'Remove plan',danger:true}))accountAction(kind,{action:'remove',id:s.active},btn);
+   return;
+  }
+  const who=s.account?.email||'this plan';
+  const off=`${k.name} models stop working in Router Bridge until you sign back in or pick another plan.`;
+  const box=s.active==='default'?el('label',{class:'check'},el('input',{type:'checkbox',id:'signout-everywhere'}),k.signOutToo):null;
+  const body=box?`Router Bridge stops using ${who}. ${off}\n\n${k.cli} itself stays signed in unless you tick the box below.`
+   :`Router Bridge signs out of ${who} and deletes that login from this computer. ${off} ${k.cli}’s own login is not affected.`;
+  if(!await ask({title:`Sign out of ${k.name}?`,body,ok:'Sign out',danger:true,extra:box}))return;
+  accountAction(kind,{action:'sign-out',id:s.active,everywhere:Boolean(box?.querySelector('input').checked)},btn);
  });
 }
 
@@ -1226,11 +1244,11 @@ async function refresh(){
   renderCodexSwitch(s.codex,s.models,s.system?.platform);
   if(!codexPending&&s.codexRestart?.startsWith('Codex restart failed:'))say('codex-message',s.codexRestart,'error');
   if(s.chatgpt){
-   $('chatgpt-status').textContent=s.chatgpt.installed?(s.chatgpt.loggedIn?(s.chatgpt.account?.method==='api-key'?'Found · signed in with an API key: sign in with ChatGPT to use plan models':'Found · signed in with ChatGPT'):'Found · not signed in: ChatGPT models fail until you log in'):'Not found: install the Codex app';
+   $('chatgpt-status').textContent=s.chatgpt.installed?(s.chatgpt.loggedIn?(s.chatgpt.account?.method==='api-key'?'Found · signed in with an API key: sign in with ChatGPT to use plan models':'Found · signed in with ChatGPT'):s.chatgpt.signedOut?'Found · Router Bridge is signed out: ChatGPT models are off':'Found · not signed in: ChatGPT models fail until you log in'):'Not found: install the Codex app';
    renderAccountPanel('chatgpt',s.chatgpt);
   }
   if(s.claudeCli){
-   $('claude-cli-status').textContent=s.claudeCli.installed?(s.claudeCli.loggedIn?'Installed · logged in':'Installed · not logged in: Claude models fail until you log in'):'Not installed';
+   $('claude-cli-status').textContent=s.claudeCli.installed?(s.claudeCli.loggedIn?'Installed · logged in':s.claudeCli.signedOut?'Installed · Router Bridge is signed out: Claude models are off':'Installed · not logged in: Claude models fail until you log in'):'Not installed';
    renderAccountPanel('claude',s.claudeCli);
   }
   const noPlan=Boolean(s.claudeCli?.checked&&s.chatgpt?.checked&&!s.claudeCli.loggedIn&&!s.chatgpt.loggedIn);
